@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { LANE_X, NUM_TRACK_SEGMENTS, TRACK_SEGMENT_LEN } from './types';
+import { LANE_X, NUM_TRACK_SEGMENTS, SECTOR_THEMES, TRACK_SEGMENT_LEN } from './types';
 
 function makeNeonSignTexture(label: string, sub: string, primaryHex: string, accentHex: string): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
@@ -72,6 +72,14 @@ function createCyberEnvTexture(renderer: THREE.WebGLRenderer): THREE.Texture {
   return rt.texture;
 }
 
+interface SpeedLine {
+  x: number;
+  y: number;
+  z: number;
+  speedMul: number;
+  len: number;
+}
+
 export class CyberpunkWorld {
   public readonly group = new THREE.Group();
   public readonly segments: THREE.Group[] = [];
@@ -79,6 +87,37 @@ export class CyberpunkWorld {
   public readonly playerLight: THREE.PointLight;
   public readonly droneLight: THREE.PointLight;
   public readonly dirLight: THREE.DirectionalLight;
+
+  private readonly scene: THREE.Scene;
+  private readonly rimLight: THREE.DirectionalLight;
+  private readonly hemiLight: THREE.HemisphereLight;
+  private readonly cyanGlowMat: THREE.MeshStandardMaterial;
+  private readonly magGlowMat: THREE.MeshStandardMaterial;
+  private readonly amberGlowMat: THREE.MeshStandardMaterial;
+  private readonly skyUniforms: {
+    uZenith: { value: THREE.Color };
+    uHorizon: { value: THREE.Color };
+    uGround: { value: THREE.Color };
+  };
+
+  // Pre-allocated target colors for zero-GC smooth sector interpolation
+  private readonly targetFog = new THREE.Color(SECTOR_THEMES[0].fogHex);
+  private readonly targetZenith = new THREE.Color(SECTOR_THEMES[0].zenithHex);
+  private readonly targetHorizon = new THREE.Color(SECTOR_THEMES[0].horizonHex);
+  private readonly targetGround = new THREE.Color(SECTOR_THEMES[0].groundHex);
+  private readonly targetPrimary = new THREE.Color(SECTOR_THEMES[0].primaryGlowHex);
+  private readonly targetSecondary = new THREE.Color(SECTOR_THEMES[0].secondaryGlowHex);
+  private readonly targetAccent = new THREE.Color(SECTOR_THEMES[0].accentGlowHex);
+  private readonly targetRim = new THREE.Color(SECTOR_THEMES[0].rimHex);
+  private readonly targetHemiSky = new THREE.Color(SECTOR_THEMES[0].hemiSkyHex);
+  private readonly targetHemiGround = new THREE.Color(SECTOR_THEMES[0].hemiGroundHex);
+
+  // Dynamic speedline streaks along tunnel periphery
+  private readonly SPEEDLINE_COUNT = 44;
+  private readonly speedLines: SpeedLine[] = [];
+  private readonly speedLineMesh: THREE.InstancedMesh;
+  private readonly speedLineMat: THREE.MeshBasicMaterial;
+  private readonly dummy = new THREE.Object3D();
 
   private readonly totalLength = NUM_TRACK_SEGMENTS * TRACK_SEGMENT_LEN;
   private readonly texturesToDispose: THREE.Texture[] = [];
@@ -89,9 +128,11 @@ export class CyberpunkWorld {
     trackAlbedo: THREE.Texture,
     tunnelWallAlbedo: THREE.Texture
   ) {
+    this.scene = scene;
+
     // Horizon-matched atmospheric fog
-    scene.fog = new THREE.FogExp2(0x070d1e, 0.0085);
-    scene.background = new THREE.Color(0x070d1e);
+    scene.fog = new THREE.FogExp2(SECTOR_THEMES[0].fogHex, 0.0085);
+    scene.background = new THREE.Color(SECTOR_THEMES[0].fogHex);
 
     // PMREM metallic reflections
     const envTex = createCyberEnvTexture(renderer);
@@ -100,15 +141,16 @@ export class CyberpunkWorld {
     this.texturesToDispose.push(envTex);
 
     // Atmospheric gradient sky dome visible at far horizon
+    this.skyUniforms = {
+      uZenith: { value: new THREE.Color(SECTOR_THEMES[0].zenithHex) },
+      uHorizon: { value: new THREE.Color(SECTOR_THEMES[0].horizonHex) },
+      uGround: { value: new THREE.Color(SECTOR_THEMES[0].groundHex) },
+    };
     const skyGeo = new THREE.SphereGeometry(260, 24, 16);
     const skyMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthWrite: false,
-      uniforms: {
-        uZenith: { value: new THREE.Color('#09132e') },
-        uHorizon: { value: new THREE.Color('#1d1842') },
-        uGround: { value: new THREE.Color('#060914') },
-      },
+      uniforms: this.skyUniforms,
       vertexShader: `
         varying vec3 vWorldDir;
         void main() {
@@ -137,8 +179,8 @@ export class CyberpunkWorld {
     scene.add(this.skyDome);
 
     // Balanced 3-point lighting (constant light count for zero mid-run shader recompiles)
-    const hemi = new THREE.HemisphereLight(0x7be0ff, 0x2b1248, 1.35);
-    scene.add(hemi);
+    this.hemiLight = new THREE.HemisphereLight(SECTOR_THEMES[0].hemiSkyHex, SECTOR_THEMES[0].hemiGroundHex, 1.35);
+    scene.add(this.hemiLight);
 
     this.dirLight = new THREE.DirectionalLight(0xd8f4ff, 2.2);
     this.dirLight.position.set(10, 22, 12);
@@ -154,10 +196,10 @@ export class CyberpunkWorld {
     scene.add(this.dirLight);
     scene.add(this.dirLight.target);
 
-    // Opposite-side magenta rim light
-    const rimLight = new THREE.DirectionalLight(0xff3ca6, 0.95);
-    rimLight.position.set(-14, 10, -18);
-    scene.add(rimLight);
+    // Opposite-side sector-tinted rim light
+    this.rimLight = new THREE.DirectionalLight(SECTOR_THEMES[0].rimHex, 0.95);
+    this.rimLight.position.set(-14, 10, -18);
+    scene.add(this.rimLight);
 
     // Two pooled PointLights (always visible=true; intensity modulated)
     this.playerLight = new THREE.PointLight(0x1ee8ff, 10, 16, 1.8);
@@ -189,21 +231,21 @@ export class CyberpunkWorld {
       roughness: 0.28,
       metalness: 0.88,
     });
-    const cyanGlowMat = new THREE.MeshStandardMaterial({
-      color: 0x10e8ff,
-      emissive: 0x08d8ff,
+    this.cyanGlowMat = new THREE.MeshStandardMaterial({
+      color: SECTOR_THEMES[0].primaryGlowHex,
+      emissive: SECTOR_THEMES[0].primaryGlowHex,
       emissiveIntensity: 1.15,
       roughness: 0.25,
     });
-    const magGlowMat = new THREE.MeshStandardMaterial({
-      color: 0xff2890,
-      emissive: 0xff1e84,
+    this.magGlowMat = new THREE.MeshStandardMaterial({
+      color: SECTOR_THEMES[0].secondaryGlowHex,
+      emissive: SECTOR_THEMES[0].secondaryGlowHex,
       emissiveIntensity: 1.15,
       roughness: 0.25,
     });
-    const amberGlowMat = new THREE.MeshStandardMaterial({
-      color: 0xffb420,
-      emissive: 0xffa010,
+    this.amberGlowMat = new THREE.MeshStandardMaterial({
+      color: SECTOR_THEMES[0].accentGlowHex,
+      emissive: SECTOR_THEMES[0].accentGlowHex,
       emissiveIntensity: 1.2,
       roughness: 0.25,
     });
@@ -266,7 +308,7 @@ export class CyberpunkWorld {
       // Glowing lane divider strips (between lanes + outer edges)
       for (const sx of [-4.45, -1.45, 1.45, 4.45]) {
         const isEdge = Math.abs(sx) > 3;
-        const strip = new THREE.Mesh(laneStripGeo, isEdge ? magGlowMat : cyanGlowMat);
+        const strip = new THREE.Mesh(laneStripGeo, isEdge ? this.magGlowMat : this.cyanGlowMat);
         strip.position.set(sx, 0.02, 0);
         seg.add(strip);
       }
@@ -302,13 +344,13 @@ export class CyberpunkWorld {
         seg.add(beam);
 
         // Glowing neon ceiling light bar under each gantry
-        const lightMat = (i + (gz > 0 ? 1 : 0)) % 2 === 0 ? cyanGlowMat : magGlowMat;
+        const lightMat = (i + (gz > 0 ? 1 : 0)) % 2 === 0 ? this.cyanGlowMat : this.magGlowMat;
         const cLight = new THREE.Mesh(ceilingLightGeo, lightMat);
         cLight.position.set(0, 7.28, gz);
         seg.add(cLight);
 
         // Side vertical neon strips on pillars
-        const vStripMat = gz > 0 ? cyanGlowMat : amberGlowMat;
+        const vStripMat = gz > 0 ? this.cyanGlowMat : this.amberGlowMat;
         for (const side of [-1, 1]) {
           const vs = new THREE.Mesh(new THREE.BoxGeometry(0.08, 4.4, 0.1), vStripMat);
           vs.position.set(side * 5.08, 3.6, gz);
@@ -337,10 +379,66 @@ export class CyberpunkWorld {
       this.group.add(seg);
     }
 
+    // Instanced ambient + Nitro speedline streaks along tunnel periphery
+    const slGeo = new THREE.BoxGeometry(0.035, 0.035, 1.0);
+    this.speedLineMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.25,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.speedLineMesh = new THREE.InstancedMesh(slGeo, this.speedLineMat, this.SPEEDLINE_COUNT);
+    this.speedLineMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.speedLineMesh.frustumCulled = false;
+
+    const slColor = new THREE.Color(0x4ef0ff);
+    for (let i = 0; i < this.SPEEDLINE_COUNT; i++) {
+      const side = i % 2 === 0 ? -1 : 1;
+      const line: SpeedLine = {
+        x: side * (3.6 + Math.random() * 1.65),
+        y: 0.7 + Math.random() * 5.6,
+        z: -Math.random() * 120,
+        speedMul: 1.5 + Math.random() * 1.1,
+        len: 2.2 + Math.random() * 3.8,
+      };
+      this.speedLines.push(line);
+      this.dummy.position.set(line.x, line.y, line.z);
+      this.dummy.scale.set(1, 1, line.len);
+      this.dummy.updateMatrix();
+      this.speedLineMesh.setMatrixAt(i, this.dummy.matrix);
+      this.speedLineMesh.setColorAt(i, i % 3 === 0 ? new THREE.Color(0xff4fa8) : slColor);
+    }
+    this.speedLineMesh.instanceMatrix.needsUpdate = true;
+    if (this.speedLineMesh.instanceColor) this.speedLineMesh.instanceColor.needsUpdate = true;
+    scene.add(this.speedLineMesh);
+
     scene.add(this.group);
   }
 
-  public update(dt: number, speed: number, playerX: number, playerY: number, nitroActive: boolean, dronePos: THREE.Vector3, time: number): void {
+  public setSector(sectorIndex: number): void {
+    const theme = SECTOR_THEMES[sectorIndex % SECTOR_THEMES.length];
+    this.targetFog.setHex(theme.fogHex);
+    this.targetZenith.set(theme.zenithHex);
+    this.targetHorizon.set(theme.horizonHex);
+    this.targetGround.set(theme.groundHex);
+    this.targetPrimary.setHex(theme.primaryGlowHex);
+    this.targetSecondary.setHex(theme.secondaryGlowHex);
+    this.targetAccent.setHex(theme.accentGlowHex);
+    this.targetRim.setHex(theme.rimHex);
+    this.targetHemiSky.setHex(theme.hemiSkyHex);
+    this.targetHemiGround.setHex(theme.hemiGroundHex);
+  }
+
+  public update(
+    dt: number,
+    speed: number,
+    playerX: number,
+    playerY: number,
+    nitroActive: boolean,
+    dronePos: THREE.Vector3,
+    time: number
+  ): void {
     const moveZ = speed * dt;
     for (const seg of this.segments) {
       seg.position.z += moveZ;
@@ -349,17 +447,62 @@ export class CyberpunkWorld {
       }
     }
 
+    // Smoothly damp sector colors across lighting, fog, sky dome & neon rails
+    const lerpAmt = 1 - Math.exp(-1.2 * dt);
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.color.lerp(this.targetFog, lerpAmt);
+    }
+    if (this.scene.background instanceof THREE.Color) {
+      this.scene.background.lerp(this.targetFog, lerpAmt);
+    }
+    this.skyUniforms.uZenith.value.lerp(this.targetZenith, lerpAmt);
+    this.skyUniforms.uHorizon.value.lerp(this.targetHorizon, lerpAmt);
+    this.skyUniforms.uGround.value.lerp(this.targetGround, lerpAmt);
+    this.cyanGlowMat.color.lerp(this.targetPrimary, lerpAmt);
+    this.cyanGlowMat.emissive.lerp(this.targetPrimary, lerpAmt);
+    this.magGlowMat.color.lerp(this.targetSecondary, lerpAmt);
+    this.magGlowMat.emissive.lerp(this.targetSecondary, lerpAmt);
+    this.amberGlowMat.color.lerp(this.targetAccent, lerpAmt);
+    this.amberGlowMat.emissive.lerp(this.targetAccent, lerpAmt);
+    this.rimLight.color.lerp(this.targetRim, lerpAmt);
+    this.hemiLight.color.lerp(this.targetHemiSky, lerpAmt);
+    this.hemiLight.groundColor.lerp(this.targetHemiGround, lerpAmt);
+
+    // Subtle energy pulse on tunnel neon rails
+    const glowBase = nitroActive ? 1.55 + Math.sin(time * 18) * 0.25 : 1.15 + Math.sin(time * 3.0) * 0.08;
+    this.cyanGlowMat.emissiveIntensity = glowBase;
+    this.magGlowMat.emissiveIntensity = glowBase;
+
+    // Speedlines intensity scales with speed and Nitro surge
+    const speedFactor = THREE.MathUtils.clamp((speed - 20) / 36, 0, 1);
+    const targetOpacity = nitroActive ? 0.68 : 0.1 + speedFactor * 0.28;
+    this.speedLineMat.opacity = THREE.MathUtils.damp(this.speedLineMat.opacity, targetOpacity, 6, dt);
+
+    const stretchMul = nitroActive ? 2.1 : 0.9 + speedFactor * 0.7;
+    for (let i = 0; i < this.SPEEDLINE_COUNT; i++) {
+      const line = this.speedLines[i];
+      line.z += speed * line.speedMul * dt;
+      if (line.z > 14) {
+        line.z = -95 - Math.random() * 45;
+      }
+      this.dummy.position.set(line.x, line.y, line.z);
+      this.dummy.scale.set(nitroActive ? 1.4 : 1.0, nitroActive ? 1.4 : 1.0, line.len * stretchMul);
+      this.dummy.updateMatrix();
+      this.speedLineMesh.setMatrixAt(i, this.dummy.matrix);
+    }
+    this.speedLineMesh.instanceMatrix.needsUpdate = true;
+
     // Keep shadow frustum centered near player
     this.dirLight.position.set(playerX + 10, 22, 12);
     this.dirLight.target.position.set(playerX, 0, -8);
 
-    // Modulate player accent light (cyan normally, blazing gold-magenta in Nitro)
+    // Modulate player accent light (sector-tinted normally, blazing gold in Nitro)
     this.playerLight.position.set(playerX, playerY + 1.8, 0.6);
     if (nitroActive) {
       this.playerLight.color.setHex(0xffb824);
       this.playerLight.intensity = 20 + Math.sin(time * 24) * 4;
     } else {
-      this.playerLight.color.setHex(0x18e8ff);
+      this.playerLight.color.copy(this.cyanGlowMat.color);
       this.playerLight.intensity = 10;
     }
 

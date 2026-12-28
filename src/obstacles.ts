@@ -2,26 +2,34 @@ import * as THREE from 'three';
 import { LANE_X, TRAIN_ROOF_Y } from './types';
 import type { LoadedModels } from './assets';
 
-export type HazardKind = 'train_static' | 'train_moving' | 'train_ramp' | 'barrier_low' | 'barrier_high' | 'patrol_laser';
+export type HazardKind =
+  | 'train_static'
+  | 'train_moving'
+  | 'train_ramp'
+  | 'barrier_low'
+  | 'barrier_high'
+  | 'patrol_laser'
+  | 'drone_strike';
 
 export interface HazardEntity {
   id: number;
   kind: HazardKind;
-  lane: number; // primary lane (0..2)
-  lanesCovered: number[]; // for patrol lasers spanning 1-2 lanes
+  lane: number;
+  lanesCovered: number[];
   mesh: THREE.Object3D;
   z: number;
   length: number;
-  extraSpeed: number; // >0 for oncoming trains
-  laserHigh: boolean; // for patrol_laser: true = slide under, false = jump over
+  extraSpeed: number;
+  laserHigh: boolean;
   smashed: boolean;
+  nearMissed: boolean;
   smashVx: number;
   smashVy: number;
   smashVz: number;
   smashSpin: number;
 }
 
-export type CollectibleKind = 'shard' | 'nitro';
+export type CollectibleKind = 'shard' | 'nitro' | 'magnet' | 'shield' | 'multiplier';
 
 export interface CollectibleEntity {
   kind: CollectibleKind;
@@ -47,12 +55,165 @@ interface Particle {
   scale: number;
 }
 
+function createMagnetPickup(): THREE.Group {
+  const g = new THREE.Group();
+  const metalMat = new THREE.MeshStandardMaterial({
+    color: 0x20324e,
+    metalness: 0.85,
+    roughness: 0.22,
+  });
+  const cyanMat = new THREE.MeshStandardMaterial({
+    color: 0x20f0ff,
+    emissive: 0x10d8ff,
+    emissiveIntensity: 2.2,
+    roughness: 0.2,
+  });
+  const redMat = new THREE.MeshStandardMaterial({
+    color: 0xff2e68,
+    emissive: 0xff1e56,
+    emissiveIntensity: 1.9,
+    roughness: 0.2,
+  });
+
+  // Curved U-shaped core
+  const arc = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.11, 10, 20, Math.PI), metalMat);
+  arc.rotation.z = Math.PI;
+  arc.position.y = 0.08;
+  g.add(arc);
+
+  // Two pole legs
+  const legGeo = new THREE.CylinderGeometry(0.11, 0.11, 0.26, 10);
+  const legL = new THREE.Mesh(legGeo, cyanMat);
+  legL.position.set(-0.32, 0.2, 0);
+  const legR = new THREE.Mesh(legGeo, redMat);
+  legR.position.set(0.32, 0.2, 0);
+  g.add(legL, legR);
+
+  // Outer rotating orbital ring
+  const halo = new THREE.Mesh(
+    new THREE.TorusGeometry(0.56, 0.025, 8, 28),
+    new THREE.MeshBasicMaterial({
+      color: 0x38e8ff,
+      transparent: true,
+      opacity: 0.72,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    })
+  );
+  halo.rotation.x = Math.PI * 0.4;
+  g.add(halo);
+  return g;
+}
+
+function createShieldPickup(): THREE.Group {
+  const g = new THREE.Group();
+  const coreMat = new THREE.MeshStandardMaterial({
+    color: 0x38f8b8,
+    emissive: 0x18e09e,
+    emissiveIntensity: 2.0,
+    roughness: 0.15,
+    metalness: 0.35,
+  });
+  const ringMat = new THREE.MeshStandardMaterial({
+    color: 0x90ffe0,
+    metalness: 0.88,
+    roughness: 0.18,
+  });
+
+  const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.34, 0), coreMat);
+  g.add(core);
+
+  const ring1 = new THREE.Mesh(new THREE.TorusGeometry(0.52, 0.04, 8, 24), ringMat);
+  ring1.rotation.x = Math.PI * 0.32;
+  const ring2 = new THREE.Mesh(new THREE.TorusGeometry(0.52, 0.04, 8, 24), ringMat);
+  ring2.rotation.y = Math.PI * 0.5;
+  ring2.rotation.x = -Math.PI * 0.28;
+  g.add(ring1, ring2);
+  return g;
+}
+
+function createMultiplierPickup(): THREE.Group {
+  const g = new THREE.Group();
+  const goldMat = new THREE.MeshStandardMaterial({
+    color: 0xffd24c,
+    emissive: 0xff9e1c,
+    emissiveIntensity: 1.9,
+    metalness: 0.75,
+    roughness: 0.2,
+  });
+  const magMat = new THREE.MeshStandardMaterial({
+    color: 0xff3ca6,
+    emissive: 0xff2494,
+    emissiveIntensity: 2.1,
+    roughness: 0.2,
+  });
+
+  // Crossed X crystal representing 2X score
+  const barGeo = new THREE.BoxGeometry(0.68, 0.14, 0.14);
+  const b1 = new THREE.Mesh(barGeo, goldMat);
+  b1.rotation.z = Math.PI / 4;
+  const b2 = new THREE.Mesh(barGeo, magMat);
+  b2.rotation.z = -Math.PI / 4;
+  g.add(b1, b2);
+
+  const halo = new THREE.Mesh(
+    new THREE.TorusGeometry(0.56, 0.032, 8, 6),
+    goldMat
+  );
+  g.add(halo);
+  return g;
+}
+
+function createDroneStrikeMesh(): THREE.Group {
+  const g = new THREE.Group();
+  const coreMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+  });
+  const glowMat = new THREE.MeshStandardMaterial({
+    color: 0xff2052,
+    emissive: 0xff1644,
+    emissiveIntensity: 3.6,
+    transparent: true,
+    opacity: 0.9,
+    roughness: 0.1,
+  });
+
+  // Energy spear / bolt hurtling down the lane
+  const core = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 3.8, 10), coreMat);
+  core.rotation.x = Math.PI / 2;
+  core.position.y = 0.85;
+  g.add(core);
+
+  const outer = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.38, 4.2, 12), glowMat);
+  outer.rotation.x = Math.PI / 2;
+  outer.position.y = 0.85;
+  g.add(outer);
+
+  // Two shockwave rings
+  const ringGeo = new THREE.TorusGeometry(0.68, 0.06, 8, 20);
+  const r1 = new THREE.Mesh(ringGeo, glowMat);
+  r1.position.set(0, 0.85, -1.2);
+  const r2 = new THREE.Mesh(ringGeo, glowMat);
+  r2.position.set(0, 0.85, 1.0);
+  g.add(r1, r2);
+  return g;
+}
+
 export class ObstacleManager {
   public readonly group = new THREE.Group();
   public hazards: HazardEntity[] = [];
   public collectibles: CollectibleEntity[] = [];
 
   private readonly models: LoadedModels;
+  private readonly magnetTemplate: THREE.Group;
+  private readonly shieldTemplate: THREE.Group;
+  private readonly multiplierTemplate: THREE.Group;
+  private readonly droneStrikeTemplate: THREE.Group;
+  private readonly warningStrips: THREE.Mesh[] = [];
+  private readonly warningMat: THREE.MeshBasicMaterial;
+  private readonly droneTargetStrip: THREE.Mesh;
+  private readonly droneTargetMat: THREE.MeshBasicMaterial;
+
   private nextId = 1;
   private spawnCursorZ = -48;
   private waveCount = 0;
@@ -61,14 +222,57 @@ export class ObstacleManager {
   private readonly laserMat: THREE.MeshStandardMaterial;
 
   // Pooled InstancedMesh particles (zero runtime material cloning)
-  private readonly MAX_PARTICLES = 120;
+  private readonly MAX_PARTICLES = 150;
   private readonly particles: Particle[] = [];
   private readonly particleMesh: THREE.InstancedMesh;
   private readonly dummy = new THREE.Object3D();
+  private readonly tempColor = new THREE.Color();
 
   constructor(scene: THREE.Scene, models: LoadedModels) {
     this.models = models;
     scene.add(this.group);
+
+    this.magnetTemplate = createMagnetPickup();
+    this.shieldTemplate = createShieldPickup();
+    this.multiplierTemplate = createMultiplierPickup();
+    this.droneStrikeTemplate = createDroneStrikeMesh();
+
+    // Pre-build 3 diegetic floor warning strips for oncoming trains
+    const warnGeo = new THREE.PlaneGeometry(2.15, 72);
+    warnGeo.rotateX(-Math.PI / 2);
+    this.warningMat = new THREE.MeshBasicMaterial({
+      color: 0xff2848,
+      transparent: true,
+      opacity: 0.0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+    });
+    for (let i = 0; i < 3; i++) {
+      const strip = new THREE.Mesh(warnGeo, this.warningMat.clone());
+      strip.position.set(LANE_X[i], 0.045, -36);
+      strip.visible = false;
+      this.warningStrips.push(strip);
+      scene.add(strip);
+    }
+
+    // Telegraph strip for Pursuit Drone EMP strike
+    const dGeo = new THREE.PlaneGeometry(2.35, 36);
+    dGeo.rotateX(-Math.PI / 2);
+    this.droneTargetMat = new THREE.MeshBasicMaterial({
+      color: 0xff1e56,
+      transparent: true,
+      opacity: 0.0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    this.droneTargetStrip = new THREE.Mesh(dGeo, this.droneTargetMat);
+    this.droneTargetStrip.position.set(0, 0.06, -12);
+    this.droneTargetStrip.visible = false;
+    scene.add(this.droneTargetStrip);
 
     this.laserMat = new THREE.MeshStandardMaterial({
       color: 0xff1678,
@@ -116,6 +320,15 @@ export class ObstacleManager {
     scene.add(this.particleMesh);
   }
 
+  public getWarmupObjects(): THREE.Object3D[] {
+    return [
+      this.magnetTemplate,
+      this.shieldTemplate,
+      this.multiplierTemplate,
+      this.droneStrikeTemplate,
+    ];
+  }
+
   public reset(): void {
     for (const h of this.hazards) this.group.remove(h.mesh);
     for (const c of this.collectibles) this.group.remove(c.mesh);
@@ -123,6 +336,9 @@ export class ObstacleManager {
     this.collectibles = [];
     this.waveCount = 0;
     this.spawnCursorZ = -48;
+
+    for (const strip of this.warningStrips) strip.visible = false;
+    this.droneTargetStrip.visible = false;
 
     for (const p of this.particles) {
       p.active = false;
@@ -136,8 +352,42 @@ export class ObstacleManager {
     }
   }
 
+  public setDroneTelegraphVisual(active: boolean, lane: number, chargeFrac: number, time: number): void {
+    if (!active) {
+      this.droneTargetStrip.visible = false;
+      return;
+    }
+    this.droneTargetStrip.visible = true;
+    this.droneTargetStrip.position.x = LANE_X[lane] ?? 0;
+    const pulse = 0.5 + Math.abs(Math.sin(time * (14 + chargeFrac * 18))) * 0.5;
+    this.droneTargetMat.opacity = (0.18 + chargeFrac * 0.34) * pulse;
+  }
+
+  public spawnDroneStrike(lane: number): void {
+    const mesh = this.droneStrikeTemplate.clone(true);
+    mesh.position.set(LANE_X[lane], 0, -56);
+    this.group.add(mesh);
+    this.hazards.push({
+      id: this.nextId++,
+      kind: 'drone_strike',
+      lane,
+      lanesCovered: [lane],
+      mesh,
+      z: -56,
+      length: 4.2,
+      extraSpeed: 28,
+      laserHigh: false,
+      smashed: false,
+      nearMissed: false,
+      smashVx: 0,
+      smashVy: 0,
+      smashVz: 0,
+      smashSpin: 0,
+    });
+  }
+
   public spawnBurst(x: number, y: number, z: number, colorHex: number, count: number, speedScale = 1.0): void {
-    const col = new THREE.Color(colorHex);
+    this.tempColor.setHex(colorHex);
     let spawned = 0;
     for (let i = 0; i < this.MAX_PARTICLES && spawned < count; i++) {
       const p = this.particles[i];
@@ -154,12 +404,43 @@ export class ObstacleManager {
       p.maxLife = 0.35 + Math.random() * 0.35;
       p.life = p.maxLife;
       p.scale = 0.7 + Math.random() * 1.1;
-      this.particleMesh.setColorAt(i, col);
+      this.particleMesh.setColorAt(i, this.tempColor);
       spawned++;
     }
     if (spawned > 0 && this.particleMesh.instanceColor) {
       this.particleMesh.instanceColor.needsUpdate = true;
     }
+  }
+
+  /** Pulls nearby uncollected shards smoothly toward player while Magnet power-up is active. */
+  public pullShardsToward(playerX: number, playerY: number, dt: number): void {
+    const pullFactor = 1 - Math.exp(-16 * dt);
+    for (const c of this.collectibles) {
+      if (c.collected || c.kind !== 'shard') continue;
+      if (c.z > 2.2 || c.z < -18) continue;
+      const dx = playerX - c.x;
+      const dy = playerY + 0.9 - c.y;
+      if (Math.abs(dx) < 8.5) {
+        c.x += dx * pullFactor;
+        c.y += dy * pullFactor;
+        c.z += (0 - c.z) * (1 - Math.exp(-6 * dt));
+        c.mesh.position.x = c.x;
+        c.mesh.position.y = c.y;
+        c.mesh.position.z = c.z;
+      }
+    }
+  }
+
+  /** Returns which lanes currently have oncoming moving trains approaching. */
+  public getIncomingTrainLanes(): [boolean, boolean, boolean] {
+    const lanes: [boolean, boolean, boolean] = [false, false, false];
+    for (const h of this.hazards) {
+      if (h.smashed || h.kind !== 'train_moving') continue;
+      if (h.z < -8 && h.z > -155) {
+        lanes[h.lane] = true;
+      }
+    }
+    return lanes;
   }
 
   private spawnTrain(lane: number, z: number, moving: boolean): void {
@@ -177,6 +458,7 @@ export class ObstacleManager {
       extraSpeed: moving ? 16 : 0,
       laserHigh: false,
       smashed: false,
+      nearMissed: false,
       smashVx: 0,
       smashVy: 0,
       smashVz: 0,
@@ -184,8 +466,15 @@ export class ObstacleManager {
     });
   }
 
-  private spawnRampWithTrain(lane: number, z: number, withNitro: boolean): void {
-    // Ramp front at z + 4.5, back at z - 4.5 (height 3.0), followed immediately by stationary train centered at z - 10.5
+  private pickPowerupKind(): CollectibleKind {
+    const r = Math.random();
+    if (r < 0.28) return 'nitro';
+    if (r < 0.56) return 'magnet';
+    if (r < 0.80) return 'shield';
+    return 'multiplier';
+  }
+
+  private spawnRampWithTrain(lane: number, z: number, withPowerup: boolean): void {
     const rampMesh = this.models.trainRamp.clone(true);
     rampMesh.position.set(LANE_X[lane], 0, z);
     this.group.add(rampMesh);
@@ -200,6 +489,7 @@ export class ObstacleManager {
       extraSpeed: 0,
       laserHigh: false,
       smashed: false,
+      nearMissed: true,
       smashVx: 0,
       smashVy: 0,
       smashVz: 0,
@@ -216,8 +506,8 @@ export class ObstacleManager {
       this.spawnCollectible('shard', lane, sy, sz);
     }
     this.spawnShardLine(lane, z - 7.0, 4, 2.6, TRAIN_ROOF_Y + 0.75);
-    if (withNitro) {
-      this.spawnCollectible('nitro', lane, TRAIN_ROOF_Y + 0.9, z - 14.5);
+    if (withPowerup) {
+      this.spawnCollectible(this.pickPowerupKind(), lane, TRAIN_ROOF_Y + 0.95, z - 14.5);
     }
   }
 
@@ -236,6 +526,7 @@ export class ObstacleManager {
       extraSpeed: 0,
       laserHigh: high,
       smashed: false,
+      nearMissed: false,
       smashVx: 0,
       smashVy: 0,
       smashVz: 0,
@@ -263,7 +554,6 @@ export class ObstacleManager {
     drone.position.set(beamCenterX, droneY, 0);
     holder.add(drone);
 
-    // Horizontal glowing laser barrier projected by Patrol Drone
     const beamGeo = new THREE.CylinderGeometry(0.085, 0.085, beamWidth, 10);
     beamGeo.rotateZ(Math.PI / 2);
     const beam = new THREE.Mesh(beamGeo, this.laserMat);
@@ -271,7 +561,6 @@ export class ObstacleManager {
     beam.name = 'LaserBeam';
     holder.add(beam);
 
-    // Secondary thinner beam for visual readability
     const beam2 = new THREE.Mesh(beamGeo, this.laserMat);
     beam2.position.set(beamCenterX, beamY + (high ? 0.32 : -0.22), 0);
     beam2.scale.set(1, 0.6, 0.6);
@@ -291,6 +580,7 @@ export class ObstacleManager {
       extraSpeed: 0,
       laserHigh: high,
       smashed: false,
+      nearMissed: false,
       smashVx: 0,
       smashVy: 0,
       smashVz: 0,
@@ -299,7 +589,23 @@ export class ObstacleManager {
   }
 
   private spawnCollectible(kind: CollectibleKind, lane: number, y: number, z: number): void {
-    const template = kind === 'nitro' ? this.models.nitroCell : this.models.shard;
+    let template: THREE.Group;
+    switch (kind) {
+      case 'nitro':
+        template = this.models.nitroCell;
+        break;
+      case 'magnet':
+        template = this.magnetTemplate;
+        break;
+      case 'shield':
+        template = this.shieldTemplate;
+        break;
+      case 'multiplier':
+        template = this.multiplierTemplate;
+        break;
+      default:
+        template = this.models.shard;
+    }
     const mesh = template.clone(true);
     const x = LANE_X[lane];
     mesh.position.set(x, y, z);
@@ -334,18 +640,16 @@ export class ObstacleManager {
     this.waveCount++;
     const z = this.spawnCursorZ;
     const pattern = this.waveCount % 6;
-    const giveNitro = this.waveCount % 5 === 2;
+    const givePowerup = this.waveCount % 3 === 1 || this.waveCount === 2;
 
     if (pattern === 1) {
-      // Ramp + Stationary Train + low barrier in adjacent lane
       const rampLane = Math.floor(Math.random() * 3);
       const otherLanes = [0, 1, 2].filter((l) => l !== rampLane);
-      this.spawnRampWithTrain(rampLane, z, giveNitro);
+      this.spawnRampWithTrain(rampLane, z, givePowerup);
       this.spawnBarrier(otherLanes[0], z - 4, false);
       this.spawnShardLine(otherLanes[1], z + 2, 5, 2.8, 0.75);
       this.spawnCursorZ -= 36;
     } else if (pattern === 2) {
-      // Patrol Drone laser barrier across 2 lanes (high = slide under, low = jump over) + clear 3rd lane
       const high = Math.random() < 0.55;
       const startLane = Math.random() < 0.5 ? 0 : 1;
       this.spawnPatrolLaser(startLane, z, high, true);
@@ -355,25 +659,23 @@ export class ObstacleManager {
         this.spawnShardJumpArc(startLane, z);
       }
       const freeLane = startLane === 0 ? 2 : 0;
-      if (giveNitro) {
-        this.spawnCollectible('nitro', freeLane, 0.95, z - 2);
+      if (givePowerup) {
+        this.spawnCollectible(this.pickPowerupKind(), freeLane, 0.98, z - 2);
       } else {
         this.spawnShardLine(freeLane, z + 2, 4, 2.8, 0.75);
       }
       this.spawnCursorZ -= 26;
     } else if (pattern === 3) {
-      // Oncoming moving train + stationary train leaving 1 open lane (always passable!)
       const openLane = Math.floor(Math.random() * 3);
       const blocked = [0, 1, 2].filter((l) => l !== openLane);
-      this.spawnTrain(blocked[0], z - 24, true); // oncoming!
+      this.spawnTrain(blocked[0], z - 24, true);
       this.spawnTrain(blocked[1], z - 4, false);
       this.spawnShardLine(openLane, z + 2, 6, 2.7, 0.75);
-      if (giveNitro) {
-        this.spawnCollectible('nitro', openLane, 0.95, z - 16);
+      if (givePowerup) {
+        this.spawnCollectible(this.pickPowerupKind(), openLane, 0.98, z - 16);
       }
       this.spawnCursorZ -= 34;
     } else if (pattern === 4) {
-      // Staggered security barriers (one high, one low, one open)
       const lanes = [0, 1, 2].sort(() => Math.random() - 0.5);
       this.spawnBarrier(lanes[0], z, false);
       this.spawnShardJumpArc(lanes[0], z);
@@ -382,28 +684,25 @@ export class ObstacleManager {
       this.spawnBarrier(lanes[2], z - 12, false);
       this.spawnCursorZ -= 28;
     } else if (pattern === 5) {
-      // Double Patrol Drone gauntlet (alternating low & high lasers)
       const l1 = Math.floor(Math.random() * 3);
       const l2 = (l1 + 1) % 3;
       this.spawnPatrolLaser(l1, z, false, false);
       this.spawnPatrolLaser(l2, z - 8, true, true);
       this.spawnShardJumpArc(l1, z);
-      if (giveNitro) {
-        this.spawnCollectible('nitro', (l1 + 2) % 3, 0.95, z - 3);
+      if (givePowerup) {
+        this.spawnCollectible(this.pickPowerupKind(), (l1 + 2) % 3, 0.98, z - 3);
       }
       this.spawnCursorZ -= 28;
     } else {
-      // Twin trains with ramp on one + moving train in middle
       const rampLane = Math.random() < 0.5 ? 0 : 2;
       const otherEdge = rampLane === 0 ? 2 : 0;
-      this.spawnRampWithTrain(rampLane, z, giveNitro);
+      this.spawnRampWithTrain(rampLane, z, givePowerup);
       this.spawnTrain(otherEdge, z - 22, true);
       this.spawnBarrier(1, z - 10, true);
       this.spawnCursorZ -= 38;
     }
   }
 
-  /** Compute the walkable surface height under the player at (x, z=0) given current y. */
   public getSurfaceY(playerX: number, playerY: number): number {
     let bestY = 0;
     for (const h of this.hazards) {
@@ -417,14 +716,12 @@ export class ObstacleManager {
       if (0 < h.z - halfLen - 0.3 || 0 > h.z + halfLen + 0.3) continue;
 
       if (h.kind === 'train_ramp') {
-        // Ramp slopes from y=0.22 at z = h.z + 4.5 (front) to y=3.04 at z = h.z - 4.5 (back)
         const frac = THREE.MathUtils.clamp((h.z + halfLen - 0) / h.length, 0, 1);
         const rampY = 0.2 + frac * (TRAIN_ROOF_Y - 0.2);
         if (playerY >= rampY - 0.85) {
           bestY = Math.max(bestY, rampY);
         }
       } else {
-        // Train roof at y = TRAIN_ROOF_Y
         if (playerY >= TRAIN_ROOF_Y - 0.7) {
           bestY = Math.max(bestY, TRAIN_ROOF_Y);
         }
@@ -441,18 +738,26 @@ export class ObstacleManager {
     h.smashVy = 10 + Math.random() * 5;
     h.smashVz = -26;
     h.smashSpin = (Math.random() - 0.5) * 14;
-    this.spawnBurst(LANE_X[h.lane], 1.5, h.z, 0xffb824, 22, 1.4);
+    this.spawnBurst(LANE_X[h.lane], 1.5, h.z, 0xffb824, 24, 1.45);
   }
 
   public update(dt: number, speed: number, time: number): void {
-    // Advance spawn cursor toward player
     this.spawnCursorZ += speed * dt;
     while (this.spawnCursorZ > -185) {
       this.spawnNextWave();
     }
 
-    // Pulse patrol laser material
     this.laserMat.emissiveIntensity = 2.8 + Math.sin(time * 18) * 0.8;
+
+    // Update diegetic warning floor strips for oncoming trains
+    const incoming = this.getIncomingTrainLanes();
+    const warnPulse = 0.14 + Math.abs(Math.sin(time * 16)) * 0.2;
+    for (let i = 0; i < 3; i++) {
+      this.warningStrips[i].visible = incoming[i];
+      if (incoming[i]) {
+        (this.warningStrips[i].material as THREE.MeshBasicMaterial).opacity = warnPulse;
+      }
+    }
 
     // Move & recycle hazards
     for (let i = this.hazards.length - 1; i >= 0; i--) {
@@ -468,6 +773,9 @@ export class ObstacleManager {
       } else {
         h.z += (speed + h.extraSpeed) * dt;
         h.mesh.position.z = h.z;
+        if (h.kind === 'drone_strike') {
+          h.mesh.rotation.z += dt * 10;
+        }
       }
 
       if (h.z > 24 || h.mesh.position.y < -15) {
@@ -482,7 +790,7 @@ export class ObstacleManager {
       c.z += speed * dt;
       c.mesh.position.z = c.z;
       c.mesh.position.y = c.y + Math.sin(time * 4.2 + c.phase) * 0.14;
-      c.mesh.rotation.y += (c.kind === 'nitro' ? 3.2 : 2.6) * dt;
+      c.mesh.rotation.y += (c.kind === 'shard' ? 2.6 : 3.2) * dt;
 
       if (c.collected || c.z > 14) {
         this.group.remove(c.mesh);
