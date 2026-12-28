@@ -1,0 +1,8 @@
+{
+  "name": "Neon Rail Runner",
+  "description": "High-speed 3D cyberpunk endless runner outrunning the Pursuit Drone across neon transit rails.",
+  "permissions": [],
+  "capabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { Timer } from 'three/addons/misc/Timer.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
@@ -30,7 +31,7 @@ export class NeonRailGame {
   private readonly camera: THREE.PerspectiveCamera;
   private readonly composer: EffectComposer;
   private readonly bloomPass: UnrealBloomPass;
-  private readonly timer = new THREE.Timer();
+  private readonly timer = new Timer();
 
   private readonly assets: LoadedAssets;
   private readonly world: CyberpunkWorld;
